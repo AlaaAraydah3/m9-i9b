@@ -12,8 +12,7 @@ section, and this docstring):
   row order matters only for the two ranked questions (#9, #12) where
   ORDER BY is in the canonical shape.
 - A Tier 3 answer that raises UnsupportedCypherError (allowlist rejection)
-  counts as incorrect for that question but is REPORTED SEPARATELY in the
-  autograder summary so learners can distinguish "LLM emitted unsafe Cypher"
+  counts as incorrect for that question but is REPORTED SEPARATELY in the autograder summary so learners can distinguish "LLM emitted unsafe Cypher"
   from "LLM emitted safe-but-wrong Cypher".
 - Aggregation: report per-question correctness plus an overall accuracy
   (correct / 15). No partial credit on rows.
@@ -21,6 +20,8 @@ section, and this docstring):
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 from .allowlist import UnsupportedCypherError, validate_query_shape
@@ -28,8 +29,6 @@ from .few_shots import EXAMPLE_PAIRS, SCHEMA_PREAMBLE
 
 
 # Graceful import — langchain_neo4j is optional (not installed in CI).
-# When unavailable, set the symbol to None and let callers decide whether
-# to skip with a clear reason or use a fake.
 try:
     from langchain_neo4j import GraphCypherQAChain  # type: ignore
     LANGCHAIN_AVAILABLE = True
@@ -41,17 +40,59 @@ except ImportError:
 def build_prompt(question: str) -> str:
     """Compose the LLM prompt: schema preamble + few-shots + question.
 
-    Course-helper stub. The exact prompt format is up to you, but at
-    minimum:
-      - Start with SCHEMA_PREAMBLE.
-      - Append each EXAMPLE_PAIRS entry as "Q: ...\\nCypher: ...".
-      - End with "Q: {question}\\nCypher:" so the LLM continues with Cypher.
+    Format:
+      - SCHEMA_PREAMBLE at the top
+      - Each EXAMPLE_PAIRS entry as "Q: ...\\nCypher: ..."
+      - Ends with "Q: {question}\\nCypher:" so the LLM continues with Cypher
     """
-    # TODO: assemble the prompt string from SCHEMA_PREAMBLE + EXAMPLE_PAIRS + question.
-    raise NotImplementedError(
-        "build_prompt is not yet implemented — see the Integration Guide "
-        "Tier 3 prompt section."
-    )
+    lines = [SCHEMA_PREAMBLE, ""]
+
+    for pair in EXAMPLE_PAIRS:
+        # Fallback to handle different key formats safely (e.g., 'question' or 'q')
+        q_text = pair.get("question") or pair.get("q")
+        lines.append(f"Q: {q_text}")
+        lines.append(f"Cypher: {pair['cypher']}")
+        if pair.get("params"):
+            lines.append(f"Params: {json.dumps(pair['params'])}")
+        lines.append("")
+
+    lines.append(f"Q: {question}")
+    lines.append("Cypher:")
+
+    return "\n".join(lines)
+
+
+def _parse_llm_response(response: str) -> tuple[str, dict]:
+    """Extract Cypher string and params dict from the LLM response.
+
+    Expected format (from few-shot examples):
+      Cypher: MATCH ...
+      Params: {"ingredient": "ginger"}
+
+    Falls back gracefully when Params line is absent.
+    """
+    # Get the raw text from LangChain AIMessage or plain string
+    text = response.content if hasattr(response, "content") else str(response)
+    text = text.strip()
+
+    # Strip "Cypher:" prefix if the LLM echoed it
+    if text.lower().startswith("cypher:"):
+        text = text[len("cypher:"):].strip()
+
+    # Split on "Params:" to separate Cypher from params
+    params: dict = {}
+    if "\nParams:" in text:
+        parts = text.split("\nParams:", 1)
+        cypher = parts[0].strip()
+        params_str = parts[1].strip()
+        try:
+            params = json.loads(params_str)
+        except (json.JSONDecodeError, ValueError):
+            params = {}
+    else:
+        cypher = text.strip()
+
+    return cypher, params
 
 
 def run_chain(driver, llm_client, question: str) -> dict[str, Any]:
@@ -59,27 +100,54 @@ def run_chain(driver, llm_client, question: str) -> dict[str, Any]:
 
     Returns a dict with keys:
       - "question": the input question
-      - "cypher":   the LLM-emitted Cypher string (or None if the LLM
-                    refused / returned empty)
-      - "params":   the params dict the LLM emitted (or {} if none)
-      - "rows":     list of result rows from session.run (or [] if
-                    the allowlist rejected the Cypher)
+      - "cypher":   the LLM-emitted Cypher string (or None)
+      - "params":   the params dict the LLM emitted (or {})
+      - "rows":     list of result rows (or [] if allowlist rejected)
       - "rejected": True iff the allowlist raised; False otherwise
       - "rejection_reason": the UnsupportedCypherError message, or None
-
-    Required behaviour:
-      1. Build the prompt via build_prompt(question).
-      2. Invoke the LLM (llm_client.invoke(prompt) — LangChain Runnable
-         convention).
-      3. Parse the LLM response to extract a Cypher string and a params
-         dict. (The few-shot format is "Cypher: ...\\nParams: {...}".)
-      4. Call validate_query_shape(cypher). Catch UnsupportedCypherError
-         and return a dict with rejected=True.
-      5. If validation passed, run the Cypher via session.run(cypher,
-         **params) and return the rows.
     """
-    # TODO: orchestrate prompt → LLM → parse → allowlist → execute.
-    raise NotImplementedError(
-        "run_chain is not yet implemented — see the Integration Guide "
-        "Tier 3 orchestration section."
-    )
+    # 1. Build the prompt
+    prompt = build_prompt(question)
+
+    # 2. Invoke the LLM
+    response = llm_client.invoke(prompt)
+
+    # 3. Parse response into (cypher, params)
+    cypher, params = _parse_llm_response(response)
+
+    if not cypher:
+        return {
+            "question": question,
+            "cypher": None,
+            "params": {},
+            "rows": [],
+            "rejected": False,
+            "rejection_reason": None,
+        }
+
+    # 4. Validate against the allowlist — must happen BEFORE session.run
+    try:
+        validate_query_shape(cypher)
+    except UnsupportedCypherError as e:
+        return {
+            "question": question,
+            "cypher": cypher,
+            "params": params,
+            "rows": [],
+            "rejected": True,
+            "rejection_reason": str(e),
+        }
+
+    # 5. Execute validated Cypher
+    with driver.session() as session:
+        result = session.run(cypher, **params)
+        rows = [row.data() for row in result]
+
+    return {
+        "question": question,
+        "cypher": cypher,
+        "params": params,
+        "rows": rows,
+        "rejected": False,
+        "rejection_reason": None,
+    }

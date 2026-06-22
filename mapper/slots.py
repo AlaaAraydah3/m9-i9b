@@ -1,51 +1,90 @@
-"""Slot extraction — fill the named slots a shape's Cypher template needs.
-
-Each shape in `shapes.CANONICAL_CYPHER` carries `$param` placeholders.
-Your `extract_slots(question, shape)` returns a dict whose keys are the
-parameter names the template expects, e.g.:
-
-  ShapeId.Q1 → {"ingredient": "ginger"}
-  ShapeId.Q5 → {"cuisine": "Sichuan", "ingredient": "ginger"}
-  ShapeId.Q9 → {"cuisine": "Italian"}
-  ShapeId.Q10 → {"max_minutes": 30}
-  ShapeId.Q14 → {"ingredient": "ginger", "exclude_ingredient": "garlic"}
-
-See `data/eval_questions.jsonl` for the gold (question_text, shape, slots)
-triples used by the autograder.
-"""
-
+"""Slot extraction."""
+import re
+import spacy
 from .shapes import ShapeId
 
+_nlp = None
+def _get_nlp():
+    global _nlp
+    if _nlp is None:
+        _nlp = spacy.load("en_core_web_sm")
+    return _nlp
+
+CUISINE_VOCAB = {
+    "world":"World","asian":"Asian","chinese":"Chinese","sichuan":"Sichuan",
+    "cantonese":"Cantonese","hunan":"Hunan","japanese":"Japanese","indian":"Indian",
+    "thai":"Thai","european":"European","italian":"Italian","tuscan":"Tuscan",
+    "sicilian":"Sicilian","french":"French","spanish":"Spanish","americas":"Americas",
+    "mexican":"Mexican","northamerican":"NorthAmerican",
+}
+INGREDIENT_VOCAB = {k:k for k in [
+    "ginger","garlic","basil","peppercorn","chili","orange","turkey","sage",
+    "tomato","corn","lemongrass","soy sauce","sesame oil","rice vinegar","miso",
+    "tofu","mushroom","carrot","onion","potato","spinach","zucchini","eggplant",
+    "lemon","lime","coconut milk","cream","butter","olive oil","flour","sugar",
+    "salt","pepper","cumin","turmeric","coriander","cardamom","cinnamon","clove",
+    "vanilla","chocolate",
+]}
+TECHNIQUE_VOCAB = {k:k for k in [
+    "wok","braising","steaming","stir-frying","deep-frying","grilling",
+    "baking","roasting","sauteing","poaching","smoking","fermenting",
+]}
+
+def _find_cuisine(text):
+    q = text.lower()
+    for key in sorted(CUISINE_VOCAB, key=len, reverse=True):
+        if re.search(r"\b" + re.escape(key) + r"\b", q):
+            return CUISINE_VOCAB[key]
+    return None
+
+def _find_ingredient(text):
+    q = text.lower()
+    for key in sorted(INGREDIENT_VOCAB, key=len, reverse=True):
+        if re.search(r"\b" + re.escape(key) + r"\b", q):
+            return INGREDIENT_VOCAB[key]
+    return None
+
+def _find_technique(text):
+    q = text.lower()
+    for key in sorted(TECHNIQUE_VOCAB, key=len, reverse=True):
+        if re.search(r"\b" + re.escape(key) + r"\b", q):
+            return TECHNIQUE_VOCAB[key]
+    return None
+
+def _find_author(text):
+    nlp = _get_nlp()
+    doc = nlp(text)
+    for ent in doc.ents:
+        if ent.label_ == "PERSON":
+            return ent.text
+    m = re.search(r"by author\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)", text)
+    if m: return m.group(1)
+    m = re.search(r"\bby\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)", text)
+    if m: return m.group(1)
+    return None
 
 def extract_slots(question: str, shape: ShapeId) -> dict:
-    """Extract slot values for the given shape from the question text.
-
-    Suggested approach:
-      - spaCy NER for PERSON entities (q2, q8 author slot).
-      - A short hand-authored vocabulary list of the cuisines and
-        ingredients in the recipe KG — string-match the question against
-        it case-insensitively. The lists are small (16 cuisines, 40
-        ingredients) so a literal-match approach is fine.
-      - For q10: a regex like `under (\\d+)\\s*minutes` to pull the
-        integer threshold.
-      - For q14: split the question on "but not" / "without" to get the
-        positive and negative ingredient slots.
-
-    Return a dict whose keys EXACTLY match the `$param` names in
-    shapes.CANONICAL_CYPHER[shape]. Returning a slot dict missing a
-    required parameter will surface as a Neo4j ParameterMissing error
-    at query time — that is fail-loud and desired.
-
-    Values must be the canonical form the KG uses (e.g., 'Italian' not
-    'italian'; 'ginger' not 'Ginger'). Match against the schema vocabulary
-    rather than echoing the surface form of the question.
-    """
-    # TODO (slot extraction):
-    # 1. For the given shape, list the parameter names you need to fill.
-    # 2. For each parameter, use a vocabulary list or a regex over the
-    #    question text to extract the value in canonical form.
-    # 3. Return the dict.
-    raise NotImplementedError(
-        "extract_slots is not yet implemented — see the Integration Guide "
-        "Slot Extraction section."
-    )
+    q = question.lower()
+    if shape == ShapeId.Q1:  return {"ingredient": _find_ingredient(question)}
+    if shape == ShapeId.Q2:  return {"author": _find_author(question)}
+    if shape == ShapeId.Q3:  return {"cuisine": _find_cuisine(question)}
+    if shape == ShapeId.Q4:  return {"cuisine": _find_cuisine(question)}
+    if shape == ShapeId.Q5:  return {"cuisine": _find_cuisine(question), "ingredient": _find_ingredient(question)}
+    if shape == ShapeId.Q6:  return {"cuisine": _find_cuisine(question), "ingredient": _find_ingredient(question)}
+    if shape == ShapeId.Q7:  return {"technique": _find_technique(question)}
+    if shape == ShapeId.Q8:  return {"author": _find_author(question), "ingredient": _find_ingredient(question)}
+    if shape == ShapeId.Q9:  return {"cuisine": _find_cuisine(question)}
+    if shape == ShapeId.Q10:
+        m = re.search(r"under\s+(\d+)\s*minutes?", q)
+        return {"max_minutes": int(m.group(1)) if m else None}
+    if shape == ShapeId.Q11: return {"cuisine": _find_cuisine(question)}
+    if shape == ShapeId.Q12: return {"cuisine": _find_cuisine(question)}
+    if shape == ShapeId.Q13: return {"ingredient": _find_ingredient(question)}
+    if shape == ShapeId.Q14:
+        for sep in ("but not", "without"):
+            if sep in q:
+                parts = q.split(sep, 1)
+                return {"ingredient": _find_ingredient(parts[0]), "exclude_ingredient": _find_ingredient(parts[1])}
+        return {}
+    if shape == ShapeId.Q15: return {"technique": _find_technique(question)}
+    return {}
